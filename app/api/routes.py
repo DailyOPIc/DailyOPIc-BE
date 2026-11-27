@@ -13,6 +13,7 @@ from typing import Annotated
 from zoneinfo import ZoneInfo
 
 from fastapi import (
+    Query,
     APIRouter,
     Depends,
     File,
@@ -28,8 +29,15 @@ from pydantic import TypeAdapter, ValidationError
 import httpx
 
 from app.models.api import (
+    ActivityDay,
+    ActivityDaysResponse,
     ActivityRewardRequest,
     ActivityRewardResponse,
+    LegacyProgressRequest,
+    LevelProgress,
+    NicknameRequest,
+    ProfileResponse,
+    XpGain,
     WalletResponse,
     WebConfirmRequest,
     WebOrderRequest,
@@ -93,6 +101,7 @@ from app.services.difficulty import (
 )
 from app.services.questions import prompt_hash, question_set_hash
 from app.services import plans, vocabulary
+from app.services import progress as progress_rules
 from app.services.plans import Plan
 from app.services.revenuecat import RevenueCatAPIError
 from app.services.web_payments import WEB_PRODUCTS, TossPaymentError, web_pass_plan
@@ -870,6 +879,115 @@ async def delete_account(
     await request.app.state.auth_service.delete_firebase_user(user.uid)
     logger.info("account deleted uidHash=%s documents=%d", _uid_hash(user.uid), removed)
     return Response(status_code=204)
+
+
+# --- 레벨 · XP · 스트릭 · 날짜별 활동 ------------------------------------------------
+
+
+def _level_progress(total_xp: int) -> LevelProgress:
+    level, level_xp, need = progress_rules.level_from_xp(total_xp)
+    return LevelProgress(level=level, xp=int(total_xp), levelXp=level_xp, levelNeed=need)
+
+
+async def _profile_response(request: Request, uid: str, progress: dict) -> ProfileResponse:
+    today = _date_key()
+    days = await request.app.state.state_store.list_activity_days(uid, [today])
+    day = days[0] if days else {}
+    return ProfileResponse(
+        nickname=progress.get("nickname"),
+        progress=_level_progress(int(progress.get("xp") or 0)),
+        streak=progress_rules.current_streak(int(progress.get("streak") or 0), progress.get("lastActiveDay"), today),
+        bestStreak=int(progress.get("bestStreak") or 0),
+        todayCount=int(day.get("total", 0)),
+        todayXp=int(day.get("xp", 0)),
+        dailyGoal=progress_rules.DAILY_GOAL,
+    )
+
+
+async def _record_activity(request: Request, uid: str, kind: str, *, xp: int | None = None) -> XpGain:
+    """활동 1건을 기록하고 XP를 준다. 그날 활동이 목표 수에 처음 닿으면 목표 XP도 같이 준다.
+    XP는 서버가 정한다(종류별 하루 상한). 실패해도 본 기능(분석 · 게임)은 막지 않도록 부르는 쪽이 감싼다."""
+    store = request.app.state.state_store
+    today = _date_key()
+    base_xp, cap = progress_rules.XP_RULES[kind]
+    before = await store.get_progress(uid)
+    result = await store.record_activity(uid, today, kind, xp=base_xp if xp is None else xp, xp_cap=cap)
+    gained = result["gained"]
+    if result["day"]["total"] == progress_rules.DAILY_GOAL and kind != "goal":
+        goal_xp, goal_cap = progress_rules.XP_RULES["goal"]
+        goal = await store.record_activity(uid, today, "goal", xp=goal_xp, xp_cap=goal_cap)
+        gained += goal["gained"]
+        result = goal
+    total = int(result["progress"]["xp"])
+    return XpGain(
+        gained=gained,
+        progress=_level_progress(total),
+        leveledUp=progress_rules.level_from_xp(total)[0] > progress_rules.level_from_xp(int(before.get("xp") or 0))[0],
+        streak=int(result["progress"]["streak"]),
+    )
+
+
+async def _record_activity_safely(request: Request, uid: str, kind: str, *, xp: int | None = None) -> XpGain | None:
+    try:
+        return await _record_activity(request, uid, kind, xp=xp)
+    except Exception:  # noqa: BLE001 - XP 기록 실패가 분석 · 게임 결과를 막으면 안 된다
+        logger.exception("activity record failed kind=%s uidHash=%s", kind, _uid_hash(uid))
+        return None
+
+
+@router.get("/v1/me/profile", response_model=ProfileResponse)
+async def my_profile(
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> ProfileResponse:
+    progress = await request.app.state.state_store.get_progress(user.uid)
+    return await _profile_response(request, user.uid, progress)
+
+
+@router.put("/v1/me/nickname", response_model=ProfileResponse)
+async def set_my_nickname(
+    payload: NicknameRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> ProfileResponse:
+    nickname = payload.nickname.strip()
+    if error := progress_rules.nickname_error(nickname):
+        raise HTTPException(status_code=422, detail={"code": "invalid_nickname", "message": error})
+    progress = await request.app.state.state_store.set_nickname(user.uid, nickname)
+    return await _profile_response(request, user.uid, progress)
+
+
+@router.get("/v1/me/activity", response_model=ActivityDaysResponse)
+async def my_activity(
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+    days: Annotated[int, Query(ge=1, le=371)] = 140,
+) -> ActivityDaysResponse:
+    """오늘(KST)부터 거슬러 days일 동안 활동이 있었던 날의 요약."""
+    today = datetime.now(KST).date()
+    keys = [(today - timedelta(days=i)).strftime("%Y%m%d") for i in range(days)]
+    stored = await request.app.state.state_store.list_activity_days(user.uid, keys)
+    return ActivityDaysResponse(
+        days=[
+            ActivityDay(
+                date=day["date"], total=int(day.get("total", 0)), xp=int(day.get("xp", 0)),
+                counts={k: int(v) for k, v in (day.get("counts") or {}).items()},
+            )
+            for day in sorted(stored, key=lambda d: d["date"])
+        ]
+    )
+
+
+@router.post("/v1/me/progress/import", response_model=ProfileResponse)
+async def import_legacy_progress(
+    payload: LegacyProgressRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> ProfileResponse:
+    progress = await request.app.state.state_store.import_legacy_progress(
+        user.uid, xp=payload.xp, streak=payload.streak, best_streak=payload.best_streak, last_day=payload.last_day,
+    )
+    return await _profile_response(request, user.uid, progress)
 
 
 # --- 웹 결제(토스페이먼츠 일반결제) -----------------------------------------------
@@ -2867,6 +2985,7 @@ async def evaluate_mock_session(
             result=serialized_result,
             ttl_hours=request.app.state.request_result_ttl_hours,
         )
+        await _record_activity_safely(request, user.uid, "mock")
         return result
     except RewardNotVerified as error:
         await request.app.state.state_store.fail_operation(

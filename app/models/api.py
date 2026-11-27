@@ -491,6 +491,70 @@ class ActivityRewardResponse(BaseModel):
     bonus_remaining: int = Field(alias="bonusRemaining")
 
 
+class LevelProgress(BaseModel):
+    """누적 XP에서 계산한 레벨(상한 없음, 레벨이 오를수록 필요한 XP가 커진다)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    level: int
+    xp: int  # 누적 XP
+    level_xp: int = Field(alias="levelXp")  # 이번 레벨에서 쌓은 XP
+    level_need: int = Field(alias="levelNeed")  # 다음 레벨까지 필요한 XP(이번 레벨 통 크기)
+
+
+class ProfileResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    nickname: str | None = None
+    progress: LevelProgress
+    streak: int
+    best_streak: int = Field(alias="bestStreak")
+    today_count: int = Field(alias="todayCount")
+    today_xp: int = Field(alias="todayXp")
+    daily_goal: int = Field(alias="dailyGoal")
+
+
+class NicknameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nickname: str = Field(min_length=1, max_length=40)
+
+
+class ActivityDay(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    date: str  # YYYYMMDD(KST)
+    total: int
+    xp: int
+    counts: dict[str, int]
+
+
+class ActivityDaysResponse(BaseModel):
+    days: list[ActivityDay]
+
+
+class LegacyProgressRequest(BaseModel):
+    """브라우저에만 있던 XP · 스트릭(한 번만 반영)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    xp: int = Field(ge=0, le=1_000_000)
+    streak: int = Field(ge=0, le=10_000)
+    best_streak: int = Field(default=0, ge=0, le=10_000, alias="bestStreak")
+    last_day: str | None = Field(default=None, alias="lastDay", pattern=r"^\d{8}$")
+
+
+class XpGain(BaseModel):
+    """활동 하나로 얻은 XP와 그 뒤의 레벨(레벨업 연출용)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    gained: int
+    progress: LevelProgress
+    leveled_up: bool = Field(alias="leveledUp")
+    streak: int
+
+
 class RewardIntentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
