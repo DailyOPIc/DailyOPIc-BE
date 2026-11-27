@@ -84,7 +84,8 @@ _MOCK_GATE_ATTEMPTS = 3
 _DEFAULT_LIMITS = PlanLimits(
     plan=Plan.FREE,
     practice_daily=1,
-    practice_ad_bonus=1,
+    # 무료 앱 사용자: 광고로 하루 5개까지(학습 단계마다 AI 분석에 토큰 1개가 들기 때문).
+    practice_ad_bonus=5,
     refresh_ad_bonus=1,
     mock_daily=1,
     mock_requires_ad=True,

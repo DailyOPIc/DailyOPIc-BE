@@ -465,6 +465,36 @@ class UsageResponse(BaseModel):
     mock_remaining: int | None = Field(default=None, alias="mockRemaining", ge=0)
     mock_session_stage: str | None = Field(default=None, alias="mockSessionStage")
     purchased_tokens: int = Field(default=0, alias="purchasedTokens", ge=0)
+    # 광고 보고 토큰 받기(무료 앱): 오늘 본 횟수 / 하루 최대 — 화면에 "n/5"로 보인다.
+    ad_rewards_used: int = Field(default=0, alias="adRewardsUsed", ge=0)
+    ad_rewards_max: int = Field(default=0, alias="adRewardsMax", ge=0)
+    # 오픽게임 게임별 오늘 플레이 수와 하루 한도
+    game_plays: dict[str, int] = Field(default_factory=dict, alias="gamePlays")
+    game_plays_limit: int = Field(default=0, alias="gamePlaysLimit", ge=0)
+
+
+class GamePlayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    game: Literal["speed", "typing", "meaning", "build", "fill", "dictation", "rain"]
+
+
+class GamePlayResponse(BaseModel):
+    """게임 한 판 시작. setIndex는 오늘 만든 게임 세트 중 이번 판에 쓸 세트(판마다 다른 문제)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    game: str
+    used: int
+    limit: int
+    set_index: int = Field(alias="setIndex")
+
+
+class GameFinishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    game: Literal["speed", "typing", "meaning", "build", "fill", "dictation", "rain"]
+    correct: int = Field(ge=0, le=500)
 
 
 class RewardPurpose(StrEnum):

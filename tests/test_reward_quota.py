@@ -32,6 +32,8 @@ ENGLISH_ONLY = re.compile(r"^[\x00-\x7F]+$")
 SESSION_HASH = "0" * 32
 
 
+FREE_AD_BONUS = plans.reward_max_for("free", RewardPurpose.PRACTICE_CREDITS)
+
 def _intent(client: TestClient, purpose: str, session_hash: str | None = None):
     body: dict[str, str] = {"purpose": purpose}
     if session_hash:
@@ -60,7 +62,8 @@ def test_reward_intent_within_quota_succeeds() -> None:
 
 def test_reward_intent_above_quota_returns_stable_code_and_korean_message() -> None:
     with TestClient(app) as client:
-        _earn(client, "practice_credits")  # 무료 플랜 데일리 광고 보너스는 하루 1회
+        for _ in range(FREE_AD_BONUS):  # 무료 플랜 데일리 광고 보너스(하루 5회)
+            _earn(client, "practice_credits")
         blocked = _intent(client, "practice_credits")
         assert blocked.status_code == 402
         detail = blocked.json()["detail"]
@@ -111,7 +114,8 @@ def test_mock_result_gate_survives_a_restarted_session() -> None:
 
 def test_reward_purposes_do_not_block_each_other() -> None:
     with TestClient(app) as client:
-        _earn(client, "practice_credits")
+        for _ in range(FREE_AD_BONUS):
+            _earn(client, "practice_credits")
         assert _intent(client, "practice_credits").status_code == 402
         # 다른 용도는 각자의 카운터를 쓴다.
         assert _intent(client, "practice_refresh").status_code == 200
@@ -197,7 +201,8 @@ def test_verified_reward_is_counted_once_on_ssv_retry() -> None:
 
 def test_quota_resets_on_the_next_kst_day(monkeypatch) -> None:
     with TestClient(app) as client:
-        _earn(client, "practice_credits")
+        for _ in range(FREE_AD_BONUS):
+            _earn(client, "practice_credits")
         assert _intent(client, "practice_credits").status_code == 402
         # 날짜 키가 바뀌면(=KST 자정) 카운터도 새로 시작한다.
         monkeypatch.setattr("app.api.routes._date_key", lambda: "20991231")

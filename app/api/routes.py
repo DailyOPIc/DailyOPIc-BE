@@ -38,6 +38,9 @@ from app.models.api import (
     LegacyProgressRequest,
     LevelProgress,
     NicknameRequest,
+    GameFinishRequest,
+    GamePlayRequest,
+    GamePlayResponse,
     PathChestResponse,
     PathResponse,
     ProfileResponse,
@@ -994,6 +997,45 @@ async def import_legacy_progress(
         user.uid, xp=payload.xp, streak=payload.streak, best_streak=payload.best_streak, last_day=payload.last_day,
     )
     return await _profile_response(request, user.uid, progress)
+
+
+# --- 오픽게임 하루 한도: 게임마다 5판(서버가 하루 5세트를 만들어 두므로 판마다 다른 세트) ---------
+
+GAME_IDS = ("speed", "typing", "meaning", "build", "fill", "dictation", "rain")
+GAME_PLAYS_PER_DAY = 5
+
+
+def _game_key(game: str) -> str:
+    return f"gamePlays_{game}"
+
+
+@router.post("/v1/games/plays", response_model=GamePlayResponse)
+async def start_game_play(
+    payload: GamePlayRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> GamePlayResponse:
+    result = await request.app.state.state_store.use_daily_counter(
+        user.uid, _date_key(), _game_key(payload.game), GAME_PLAYS_PER_DAY
+    )
+    if not result["allowed"]:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "game_daily_limit", "message": f"오늘은 이 게임을 {GAME_PLAYS_PER_DAY}판 모두 했어요. 내일 새 문제로 다시 열려요."},
+        )
+    return GamePlayResponse(
+        game=payload.game, used=result["used"], limit=GAME_PLAYS_PER_DAY, setIndex=(result["used"] - 1) % GAME_PLAYS_PER_DAY
+    )
+
+
+@router.post("/v1/games/plays/finish", response_model=XpGain)
+async def finish_game_play(
+    payload: GameFinishRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> XpGain:
+    """한 판 끝: 정답 수만큼 XP(한 판 최대 15, 하루 상한은 XP 규칙이 막는다)."""
+    return await _record_activity(request, user.uid, "game", xp=min(payload.correct, 15))
 
 
 # --- 학습 경로(듀오링고형): 10단계 묶음이 끝없이 이어진다 ------------------------------
@@ -2515,6 +2557,10 @@ async def usage(
             if _spends_purchased_tokens(user)
             else 0
         ),
+        adRewardsUsed=int(value.get("practiceCreditRewardCount", 0)),
+        adRewardsMax=plans.reward_max_for(plan, RewardPurpose.PRACTICE_CREDITS),
+        gamePlays={game: int(value.get(_game_key(game), 0)) for game in GAME_IDS},
+        gamePlaysLimit=GAME_PLAYS_PER_DAY,
     )
 
 

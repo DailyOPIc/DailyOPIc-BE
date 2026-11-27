@@ -109,3 +109,26 @@ def test_chests_need_progress_open_once_and_cap_tokens(monkeypatch: pytest.Monke
         asyncio.run(store.set_path(USER_ID, {**path, "done": 4}))
         fourth = client.post("/v1/path/chests/4", headers=_headers()).json()
         assert fourth["opened"] is True and fourth["tokenGranted"] is False
+
+
+def test_game_daily_limit_rotates_sets_and_shows_in_usage() -> None:
+    with TestClient(app) as client:
+        indexes = []
+        for _ in range(5):
+            response = client.post("/v1/games/plays", json={"game": "speed"}, headers=_headers())
+            assert response.status_code == 200
+            indexes.append(response.json()["setIndex"])
+        assert indexes == [0, 1, 2, 3, 4]  # 판마다 다른 세트
+        sixth = client.post("/v1/games/plays", json={"game": "speed"}, headers=_headers())
+        assert sixth.status_code == 429 and sixth.json()["detail"]["code"] == "game_daily_limit"
+        # 다른 게임은 따로 센다
+        assert client.post("/v1/games/plays", json={"game": "rain"}, headers=_headers()).status_code == 200
+        assert client.post("/v1/games/plays", json={"game": "chess"}, headers=_headers()).status_code == 422
+
+        usage = client.get("/v1/usage", headers=_headers()).json()
+        assert usage["gamePlays"]["speed"] == 5 and usage["gamePlays"]["rain"] == 1
+        assert usage["gamePlaysLimit"] == 5
+        assert usage["adRewardsUsed"] == 0 and usage["adRewardsMax"] == 5
+
+        finish = client.post("/v1/games/plays/finish", json={"game": "speed", "correct": 40}, headers=_headers())
+        assert finish.status_code == 200 and finish.json()["gained"] == 15  # 한 판 최대 15

@@ -397,6 +397,11 @@ class StateStore(ABC):
     ) -> dict[str, Any]:
         """브라우저에만 있던 XP · 스트릭을 한 번만 옮긴다(서버 값보다 클 때만)."""
 
+    @abstractmethod
+    async def use_daily_counter(self, uid: str, date_key: str, key: str, limit: int) -> dict[str, Any]:
+        """dailyUsage의 key 카운터를 한도 안에서 1 올린다(예: gamePlays_speed).
+        반환: {"allowed": bool, "used": int}."""
+
     # --- 학습 경로(userProgress.path): 지금 묶음 · 끝낸 단계 수 · 연 상자 -----------------
     @abstractmethod
     async def get_path(self, uid: str) -> dict[str, Any] | None: ...
@@ -814,6 +819,16 @@ class InMemoryStateStore(StateStore):
             progress = self._progress.setdefault(uid, {**_progress_defaults(), "uid": uid})
             _apply_legacy(progress, xp=xp, streak=streak, best_streak=best_streak, last_day=last_day)
             return deepcopy(progress)
+
+    async def use_daily_counter(self, uid: str, date_key: str, key: str, limit: int) -> dict[str, Any]:
+        async with self._lock:
+            usage = self._usage.setdefault(self._usage_id(uid, date_key), _usage_defaults())
+            usage["date"] = date_key
+            used = int(usage.get(key, 0))
+            if used >= limit:
+                return {"allowed": False, "used": used}
+            usage[key] = used + 1
+            return {"allowed": True, "used": used + 1}
 
     async def get_path(self, uid: str) -> dict[str, Any] | None:
         async with self._lock:
@@ -2114,6 +2129,22 @@ class FirestoreStateStore(StateStore):
                 return progress
 
             return apply(self._client.transaction(max_attempts=10))
+
+        return await asyncio.to_thread(run)
+
+    async def use_daily_counter(self, uid: str, date_key: str, key: str, limit: int) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            usage_ref = self._client.collection("dailyUsage").document(self._usage_id(uid, date_key))
+
+            @firestore.transactional
+            def apply(transaction: firestore.Transaction) -> dict[str, Any]:
+                used = int((usage_ref.get(transaction=transaction).to_dict() or {}).get(key, 0))
+                if used >= limit:
+                    return {"allowed": False, "used": used}
+                transaction.set(usage_ref, {"uid": uid, "date": date_key, key: used + 1}, merge=True)
+                return {"allowed": True, "used": used + 1}
+
+            return apply(self._client.transaction(max_attempts=20))
 
         return await asyncio.to_thread(run)
 
