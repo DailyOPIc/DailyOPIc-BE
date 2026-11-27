@@ -555,6 +555,29 @@ class XpGain(BaseModel):
     streak: int
 
 
+class PathResponse(BaseModel):
+    """학습 경로: 10단계 묶음 하나와 진행도. 지금 단계(done+1)를 AI 분석까지 끝내야 다음이 열린다."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    chapter: int
+    question_set: QuestionSetResponse = Field(alias="set")
+    done: int  # 이 묶음에서 끝낸 단계 수(0~10)
+    steps: int
+    chest_slots: list[int] = Field(alias="chestSlots")  # 이 단계를 끝내면 열리는 상자 위치
+    claimed_chests: list[int] = Field(alias="claimedChests")
+    next_locked: bool = Field(alias="nextLocked")  # 오늘 새 묶음 한도에 걸림(무료: 하루 1묶음)
+
+
+class PathChestResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    opened: bool
+    token_granted: bool = Field(alias="tokenGranted")  # 상자 토큰은 하루 3개까지, 그 뒤는 XP만
+    bonus_remaining: int = Field(alias="bonusRemaining")
+    xp: XpGain | None = None
+
+
 class RewardIntentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

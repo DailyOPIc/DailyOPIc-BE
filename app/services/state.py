@@ -397,6 +397,21 @@ class StateStore(ABC):
     ) -> dict[str, Any]:
         """브라우저에만 있던 XP · 스트릭을 한 번만 옮긴다(서버 값보다 클 때만)."""
 
+    # --- 학습 경로(userProgress.path): 지금 묶음 · 끝낸 단계 수 · 연 상자 -----------------
+    @abstractmethod
+    async def get_path(self, uid: str) -> dict[str, Any] | None: ...
+
+    @abstractmethod
+    async def set_path(self, uid: str, path: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    async def advance_path_step(self, uid: str, set_id: str, number: int) -> bool:
+        """지금 묶음의 다음 단계(done+1)를 끝냈으면 한 칸 올리고 True."""
+
+    @abstractmethod
+    async def claim_path_chest(self, uid: str, set_id: str, slot: int) -> bool:
+        """그 상자 위치까지 단계를 끝냈고 아직 안 열었으면 열고 True."""
+
     # --- 웹 결제(토스 일반결제) -------------------------------------------------
     @abstractmethod
     async def get_wallet(self, uid: str) -> dict[str, Any]:
@@ -531,6 +546,23 @@ def _apply_legacy(progress: dict[str, Any], *, xp: int, streak: int, best_streak
     if last_day and re.fullmatch(r"\d{8}", last_day) and not progress.get("lastActiveDay"):
         progress["streak"] = min(max(0, streak), progress_rules.LEGACY_STREAK_CAP)
         progress["lastActiveDay"] = last_day
+
+
+def _advance_path(path: dict[str, Any] | None, set_id: str, number: int) -> bool:
+    if not path or path.get("setId") != set_id or int(path.get("done", 0)) != number - 1:
+        return False
+    path["done"] = number
+    return True
+
+
+def _claim_path_chest(path: dict[str, Any] | None, set_id: str, slot: int) -> bool:
+    if not path or path.get("setId") != set_id or int(path.get("done", 0)) < slot:
+        return False
+    chests = list(path.get("chests") or [])
+    if slot in chests:
+        return False
+    path["chests"] = [*chests, slot]
+    return True
 
 
 def _usage_defaults() -> dict[str, int]:
@@ -782,6 +814,22 @@ class InMemoryStateStore(StateStore):
             progress = self._progress.setdefault(uid, {**_progress_defaults(), "uid": uid})
             _apply_legacy(progress, xp=xp, streak=streak, best_streak=best_streak, last_day=last_day)
             return deepcopy(progress)
+
+    async def get_path(self, uid: str) -> dict[str, Any] | None:
+        async with self._lock:
+            return deepcopy((self._progress.get(uid) or {}).get("path"))
+
+    async def set_path(self, uid: str, path: dict[str, Any]) -> None:
+        async with self._lock:
+            self._progress.setdefault(uid, {**_progress_defaults(), "uid": uid})["path"] = deepcopy(path)
+
+    async def advance_path_step(self, uid: str, set_id: str, number: int) -> bool:
+        async with self._lock:
+            return _advance_path((self._progress.get(uid) or {}).get("path"), set_id, number)
+
+    async def claim_path_chest(self, uid: str, set_id: str, slot: int) -> bool:
+        async with self._lock:
+            return _claim_path_chest((self._progress.get(uid) or {}).get("path"), set_id, slot)
 
     async def get_wallet(self, uid: str) -> dict[str, Any]:
         async with self._lock:
@@ -2068,6 +2116,34 @@ class FirestoreStateStore(StateStore):
             return apply(self._client.transaction(max_attempts=10))
 
         return await asyncio.to_thread(run)
+
+    async def get_path(self, uid: str) -> dict[str, Any] | None:
+        return (await self.get_progress(uid)).get("path")
+
+    async def set_path(self, uid: str, path: dict[str, Any]) -> None:
+        await asyncio.to_thread(self._progress_ref(uid).set, {"uid": uid, "path": path}, merge=True)
+
+    async def _update_path(self, uid: str, change: Callable[[dict[str, Any] | None], bool]) -> bool:
+        def run() -> bool:
+            ref = self._progress_ref(uid)
+
+            @firestore.transactional
+            def apply(transaction: firestore.Transaction) -> bool:
+                path = (ref.get(transaction=transaction).to_dict() or {}).get("path")
+                changed = change(path)
+                if changed:
+                    transaction.set(ref, {"uid": uid, "path": path}, merge=True)
+                return changed
+
+            return apply(self._client.transaction(max_attempts=10))
+
+        return await asyncio.to_thread(run)
+
+    async def advance_path_step(self, uid: str, set_id: str, number: int) -> bool:
+        return await self._update_path(uid, lambda path: _advance_path(path, set_id, number))
+
+    async def claim_path_chest(self, uid: str, set_id: str, slot: int) -> bool:
+        return await self._update_path(uid, lambda path: _claim_path_chest(path, set_id, slot))
 
     async def get_wallet(self, uid: str) -> dict[str, Any]:
         def read() -> dict[str, Any]:
