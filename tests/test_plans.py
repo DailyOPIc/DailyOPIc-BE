@@ -30,7 +30,7 @@ class TestPlanLimitsFree:
         # 기본 한도
         assert limits.plan == Plan.FREE
         assert limits.practice_daily == 1
-        assert limits.practice_ad_bonus == 1
+        assert limits.practice_ad_bonus == 5
         assert limits.refresh_ad_bonus == 1
         assert limits.mock_daily == 1
 
@@ -366,7 +366,7 @@ class TestRewardMaxForFunction:
 
     def test_practice_bonus_reflects_plan(self) -> None:
         """연습 보너스는 플랜별 광고 보너스 값."""
-        assert reward_max_for(Plan.FREE, RewardPurpose.PRACTICE_CREDITS) == 1
+        assert reward_max_for(Plan.FREE, RewardPurpose.PRACTICE_CREDITS) == 5
         assert reward_max_for(Plan.BASIC, RewardPurpose.PRACTICE_CREDITS) == 0
         assert reward_max_for(Plan.PLUS, RewardPurpose.PRACTICE_CREDITS) == 0
         assert reward_max_for(Plan.PRO, RewardPurpose.PRACTICE_CREDITS) == 0

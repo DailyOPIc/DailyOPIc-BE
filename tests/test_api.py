@@ -617,8 +617,8 @@ def test_mock_session_v2_requires_three_verified_gates_and_resumes() -> None:
 
 def test_daily_reward_intent_quota_returns_402() -> None:
     with TestClient(app) as client:
-        # 무료 플랜: 데일리 광고 보너스는 하루 1회.
-        for _ in range(1):
+        # 무료 플랜: 데일리 광고 보너스는 하루 5회.
+        for _ in range(5):
             response = client.post(
                 "/v1/ad-rewards/intents",
                 headers=_headers(),
@@ -901,7 +901,7 @@ def test_capabilities_endpoint_returns_plan_and_quota_policy() -> None:
     # FREE 플랜 기본값 (기본값은 entitlement 없으면 FREE)
     assert policy["practiceDaily"] == 1
     assert policy["mockSessionsPerDay"] == 1
-    assert policy["practiceAdBonus"] == 1
+    assert policy["practiceAdBonus"] == 5
     assert policy["dailyRefreshRewards"] == 1
     assert policy["analysisDepth"] == "summary"
     assert policy["adsEnabled"] is True
@@ -1006,7 +1006,7 @@ def test_quota_policy_keeps_existing_quota_and_depth_values() -> None:
     free = _quota_policy_for(Plan.FREE)
     pro = _quota_policy_for(Plan.PRO)
 
-    assert (free.practice_daily, free.practice_ad_bonus) == (1, 1)
+    assert (free.practice_daily, free.practice_ad_bonus) == (1, 5)
     assert (free.history_days, free.analysis_depth, free.review_set) == (7, "summary", False)
     assert (pro.practice_daily, pro.mock_sessions_per_day) == (20, 5)
     assert (pro.history_days, pro.analysis_depth, pro.review_set) == (None, "full", True)

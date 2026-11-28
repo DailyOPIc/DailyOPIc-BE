@@ -4,15 +4,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import re
 import secrets
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
 from fastapi import (
+    Query,
     APIRouter,
     Depends,
     File,
@@ -28,8 +31,20 @@ from pydantic import TypeAdapter, ValidationError
 import httpx
 
 from app.models.api import (
+    ActivityDay,
+    ActivityDaysResponse,
     ActivityRewardRequest,
     ActivityRewardResponse,
+    LegacyProgressRequest,
+    LevelProgress,
+    NicknameRequest,
+    GameFinishRequest,
+    GamePlayRequest,
+    GamePlayResponse,
+    PathChestResponse,
+    PathResponse,
+    ProfileResponse,
+    XpGain,
     WalletResponse,
     WebConfirmRequest,
     WebOrderRequest,
@@ -93,6 +108,7 @@ from app.services.difficulty import (
 )
 from app.services.questions import prompt_hash, question_set_hash
 from app.services import plans, vocabulary
+from app.services import progress as progress_rules
 from app.services.plans import Plan
 from app.services.revenuecat import RevenueCatAPIError
 from app.services.web_payments import WEB_PRODUCTS, TossPaymentError, web_pass_plan
@@ -491,6 +507,8 @@ async def _create_daily_pool(
     date_key: str,
     set_id: str | None = None,
     focus_dimension: str | None = None,
+    post_process: Callable[[list[GeneratedQuestion]], list[GeneratedQuestion]] | None = None,
+    expires_in_days: int = 2,
 ) -> QuestionSetResponse:
     initial_level = _request_initial_level(payload)
     effective_level = adjusted_level(initial_level, adjustment)
@@ -544,7 +562,7 @@ async def _create_daily_pool(
             },
         ) from error
 
-    questions = generation.questions
+    questions = post_process(generation.questions) if post_process else generation.questions
     saved_set_id = set_id or str(uuid.uuid4())
     serialized = [item.model_dump(by_alias=True, mode="json") for item in questions]
     set_hash = question_set_hash(serialized)
@@ -565,7 +583,7 @@ async def _create_daily_pool(
         survey=payload.survey.model_dump(mode="json") if payload.survey else None,
         question_hash=set_hash,
         questions=serialized,
-        expires_at=datetime.now(UTC) + timedelta(days=2),
+        expires_at=datetime.now(UTC) + timedelta(days=expires_in_days),
         source=source,
         date_key=date_key,
         generation_metadata=generation_metadata,
@@ -870,6 +888,283 @@ async def delete_account(
     await request.app.state.auth_service.delete_firebase_user(user.uid)
     logger.info("account deleted uidHash=%s documents=%d", _uid_hash(user.uid), removed)
     return Response(status_code=204)
+
+
+# --- 레벨 · XP · 스트릭 · 날짜별 활동 ------------------------------------------------
+
+
+def _level_progress(total_xp: int) -> LevelProgress:
+    level, level_xp, need = progress_rules.level_from_xp(total_xp)
+    return LevelProgress(level=level, xp=int(total_xp), levelXp=level_xp, levelNeed=need)
+
+
+async def _profile_response(request: Request, uid: str, progress: dict) -> ProfileResponse:
+    today = _date_key()
+    days = await request.app.state.state_store.list_activity_days(uid, [today])
+    day = days[0] if days else {}
+    return ProfileResponse(
+        nickname=progress.get("nickname"),
+        progress=_level_progress(int(progress.get("xp") or 0)),
+        streak=progress_rules.current_streak(int(progress.get("streak") or 0), progress.get("lastActiveDay"), today),
+        bestStreak=int(progress.get("bestStreak") or 0),
+        todayCount=int(day.get("total", 0)),
+        todayXp=int(day.get("xp", 0)),
+        dailyGoal=progress_rules.DAILY_GOAL,
+    )
+
+
+async def _record_activity(request: Request, uid: str, kind: str, *, xp: int | None = None) -> XpGain:
+    """활동 1건을 기록하고 XP를 준다. 그날 활동이 목표 수에 처음 닿으면 목표 XP도 같이 준다.
+    XP는 서버가 정한다(종류별 하루 상한). 실패해도 본 기능(분석 · 게임)은 막지 않도록 부르는 쪽이 감싼다."""
+    store = request.app.state.state_store
+    today = _date_key()
+    base_xp, cap = progress_rules.XP_RULES[kind]
+    before = await store.get_progress(uid)
+    result = await store.record_activity(uid, today, kind, xp=base_xp if xp is None else xp, xp_cap=cap)
+    gained = result["gained"]
+    if result["day"]["total"] == progress_rules.DAILY_GOAL and kind != "goal":
+        goal_xp, goal_cap = progress_rules.XP_RULES["goal"]
+        goal = await store.record_activity(uid, today, "goal", xp=goal_xp, xp_cap=goal_cap)
+        gained += goal["gained"]
+        result = goal
+    total = int(result["progress"]["xp"])
+    return XpGain(
+        gained=gained,
+        progress=_level_progress(total),
+        leveledUp=progress_rules.level_from_xp(total)[0] > progress_rules.level_from_xp(int(before.get("xp") or 0))[0],
+        streak=int(result["progress"]["streak"]),
+    )
+
+
+async def _record_activity_safely(request: Request, uid: str, kind: str, *, xp: int | None = None) -> XpGain | None:
+    try:
+        return await _record_activity(request, uid, kind, xp=xp)
+    except Exception:  # noqa: BLE001 - XP 기록 실패가 분석 · 게임 결과를 막으면 안 된다
+        logger.exception("activity record failed kind=%s uidHash=%s", kind, _uid_hash(uid))
+        return None
+
+
+@router.get("/v1/me/profile", response_model=ProfileResponse)
+async def my_profile(
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> ProfileResponse:
+    progress = await request.app.state.state_store.get_progress(user.uid)
+    return await _profile_response(request, user.uid, progress)
+
+
+@router.put("/v1/me/nickname", response_model=ProfileResponse)
+async def set_my_nickname(
+    payload: NicknameRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> ProfileResponse:
+    nickname = payload.nickname.strip()
+    if error := progress_rules.nickname_error(nickname):
+        raise HTTPException(status_code=422, detail={"code": "invalid_nickname", "message": error})
+    progress = await request.app.state.state_store.set_nickname(user.uid, nickname)
+    return await _profile_response(request, user.uid, progress)
+
+
+@router.get("/v1/me/activity", response_model=ActivityDaysResponse)
+async def my_activity(
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+    days: Annotated[int, Query(ge=1, le=371)] = 140,
+) -> ActivityDaysResponse:
+    """오늘(KST)부터 거슬러 days일 동안 활동이 있었던 날의 요약."""
+    today = datetime.now(KST).date()
+    keys = [(today - timedelta(days=i)).strftime("%Y%m%d") for i in range(days)]
+    stored = await request.app.state.state_store.list_activity_days(user.uid, keys)
+    return ActivityDaysResponse(
+        days=[
+            ActivityDay(
+                date=day["date"], total=int(day.get("total", 0)), xp=int(day.get("xp", 0)),
+                counts={k: int(v) for k, v in (day.get("counts") or {}).items()},
+            )
+            for day in sorted(stored, key=lambda d: d["date"])
+        ]
+    )
+
+
+@router.post("/v1/me/progress/import", response_model=ProfileResponse)
+async def import_legacy_progress(
+    payload: LegacyProgressRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> ProfileResponse:
+    progress = await request.app.state.state_store.import_legacy_progress(
+        user.uid, xp=payload.xp, streak=payload.streak, best_streak=payload.best_streak, last_day=payload.last_day,
+    )
+    return await _profile_response(request, user.uid, progress)
+
+
+# --- 오픽게임 하루 한도: 게임마다 5판(서버가 하루 5세트를 만들어 두므로 판마다 다른 세트) ---------
+
+GAME_IDS = ("speed", "typing", "meaning", "build", "fill", "dictation", "rain")
+GAME_PLAYS_PER_DAY = 5
+
+
+def _game_key(game: str) -> str:
+    return f"gamePlays_{game}"
+
+
+@router.post("/v1/games/plays", response_model=GamePlayResponse)
+async def start_game_play(
+    payload: GamePlayRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> GamePlayResponse:
+    result = await request.app.state.state_store.use_daily_counter(
+        user.uid, _date_key(), _game_key(payload.game), GAME_PLAYS_PER_DAY
+    )
+    if not result["allowed"]:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "game_daily_limit", "message": f"오늘은 이 게임을 {GAME_PLAYS_PER_DAY}판 모두 했어요. 내일 새 문제로 다시 열려요."},
+        )
+    return GamePlayResponse(
+        game=payload.game, used=result["used"], limit=GAME_PLAYS_PER_DAY, setIndex=(result["used"] - 1) % GAME_PLAYS_PER_DAY
+    )
+
+
+@router.post("/v1/games/plays/finish", response_model=XpGain)
+async def finish_game_play(
+    payload: GameFinishRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> XpGain:
+    """한 판 끝: 정답 수만큼 XP(한 판 최대 15, 하루 상한은 XP 규칙이 막는다)."""
+    return await _record_activity(request, user.uid, "game", xp=min(payload.correct, 15))
+
+
+# --- 학습 경로(듀오링고형): 10단계 묶음이 끝없이 이어진다 ------------------------------
+
+PATH_STEPS = 10
+PATH_CHEST_SLOTS = (4, 8, 10)  # 이 단계를 끝내면 상자가 열린다(3~5단계마다)
+PATH_CHEST_TOKENS_PER_DAY = 3
+# 유료는 "제한 없음"이지만 AI 비용 사고를 막는 상한(하루 300단계)을 둔다.
+PATH_PAID_CHAPTERS_PER_DAY = 30
+
+
+def _chapter_limit(plan: Plan) -> int:
+    return 1 if plan is Plan.FREE else PATH_PAID_CHAPTERS_PER_DAY
+
+
+def _chapter_questions(questions: list[GeneratedQuestion]) -> list[GeneratedQuestion]:
+    """오늘의 문제 풀(14문제)에서 10개를 무작위 순서로 골라 1~10으로 번호를 다시 매긴다."""
+    picked = random.sample(questions, min(PATH_STEPS, len(questions)))
+    return [item.model_copy(update={"number": index}) for index, item in enumerate(picked, 1)]
+
+
+def _chapters_made_today(path: dict | None) -> int:
+    return int(path.get("chaptersToday", 0)) if path and path.get("chapterDay") == _date_key() else 0
+
+
+async def _path_response(request: Request, uid: str, path: dict) -> PathResponse | None:
+    record = await request.app.state.state_store.get_question_set(uid=uid, set_id=path["setId"], mode="daily")
+    if not record:
+        return None
+    plan = await _current_plan(request, uid)
+    return PathResponse(
+        chapter=int(path["chapter"]),
+        set=_question_set_response_from_record(record, model_version=request.app.state.ai_service.model),
+        done=int(path.get("done", 0)),
+        steps=PATH_STEPS,
+        chestSlots=list(PATH_CHEST_SLOTS),
+        claimedChests=[int(slot) for slot in path.get("chests") or []],
+        nextLocked=_chapters_made_today(path) >= _chapter_limit(plan),
+    )
+
+
+async def _create_chapter(request: Request, user: CurrentUser, payload: PracticeSetRequest, before: dict | None) -> dict:
+    """새 10단계 묶음(AI 1회). 같은 묶음을 두 번 만들지 않도록 operation으로 묶는다."""
+    store = request.app.state.state_store
+    number = int((before or {}).get("chapter", 0)) + 1
+    operation, operation_id = "path_chapter", f"chapter-{number}"
+    reservation = await _reserve_operation(
+        request, user, operation=operation, operation_id=operation_id, payload={"chapter": number}
+    )
+    if reservation.status == "cached" and reservation.result:
+        return reservation.result
+    try:
+        response = await _create_daily_pool(
+            request, user, payload,
+            adjustment=DifficultyAdjustment.SAME, source="path", date_key=_date_key(),
+            post_process=_chapter_questions, expires_in_days=365,
+        )
+        path = {
+            "chapter": number, "setId": response.set_id, "done": 0, "chests": [],
+            "chapterDay": _date_key(), "chaptersToday": _chapters_made_today(before) + 1,
+        }
+        await store.set_path(user.uid, path)
+        await store.complete_operation(
+            uid=user.uid, operation=operation, operation_id=operation_id,
+            result=path, ttl_hours=request.app.state.request_result_ttl_hours,
+        )
+        return path
+    except Exception:
+        await store.fail_operation(uid=user.uid, operation=operation, operation_id=operation_id, retryable=True)
+        raise
+
+
+async def _complete_path_step(request: Request, uid: str, set_id: str, number: int) -> None:
+    """학습 단계의 AI 분석이 성공했다 → 그 단계가 지금 단계면 다음 단계를 열고 XP를 준다."""
+    if await request.app.state.state_store.advance_path_step(uid, set_id, number):
+        await _record_activity_safely(request, uid, "step")
+
+
+@router.post("/v1/path", response_model=PathResponse)
+async def get_path(
+    payload: PracticeSetRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> PathResponse:
+    """지금 학습 경로. 처음이면 첫 묶음을 만든다(문제 생성에 단계 · 설문이 필요해 POST)."""
+    path = await request.app.state.state_store.get_path(user.uid)
+    if path and (response := await _path_response(request, user.uid, path)):
+        return response
+    path = await _create_chapter(request, user, payload, path)
+    response = await _path_response(request, user.uid, path)
+    assert response is not None
+    return response
+
+
+@router.post("/v1/path/next-chapter", response_model=PathResponse)
+async def next_path_chapter(
+    payload: PracticeSetRequest,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> PathResponse:
+    path = await request.app.state.state_store.get_path(user.uid)
+    if not path or int(path.get("done", 0)) < PATH_STEPS:
+        raise HTTPException(status_code=409, detail={"code": "chapter_not_finished", "message": "지금 묶음을 먼저 끝내 주세요."})
+    if _chapters_made_today(path) >= _chapter_limit(await _current_plan(request, user.uid)):
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={"code": "path_daily_limit", "message": "무료 플랜은 하루 10단계까지예요. 내일 새 단계가 열려요."},
+        )
+    path = await _create_chapter(request, user, payload, path)
+    response = await _path_response(request, user.uid, path)
+    assert response is not None
+    return response
+
+
+@router.post("/v1/path/chests/{slot}", response_model=PathChestResponse)
+async def open_path_chest(
+    slot: int,
+    request: Request,
+    user: Annotated[CurrentUser, Depends(current_user)],
+) -> PathChestResponse:
+    store = request.app.state.state_store
+    path = await store.get_path(user.uid)
+    if slot not in PATH_CHEST_SLOTS or not path:
+        raise HTTPException(status_code=404, detail={"code": "chest_not_found"})
+    if not await store.claim_path_chest(user.uid, str(path["setId"]), slot):
+        raise HTTPException(status_code=409, detail={"code": "chest_locked", "message": "아직 열 수 없는 상자예요."})
+    grant = await store.grant_activity_bonus(user.uid, _date_key(), "pathChest", PATH_CHEST_TOKENS_PER_DAY)
+    xp = await _record_activity_safely(request, user.uid, "chest")
+    return PathChestResponse(opened=True, tokenGranted=grant["granted"], bonusRemaining=grant["bonusRemaining"], xp=xp)
 
 
 # --- 웹 결제(토스페이먼츠 일반결제) -----------------------------------------------
@@ -2262,6 +2557,10 @@ async def usage(
             if _spends_purchased_tokens(user)
             else 0
         ),
+        adRewardsUsed=int(value.get("practiceCreditRewardCount", 0)),
+        adRewardsMax=plans.reward_max_for(plan, RewardPurpose.PRACTICE_CREDITS),
+        gamePlays={game: int(value.get(_game_key(game), 0)) for game in GAME_IDS},
+        gamePlaysLimit=GAME_PLAYS_PER_DAY,
     )
 
 
@@ -2615,6 +2914,12 @@ async def evaluate_practice(
     question = next((item for item in questions if item.number == question_number), None)
     if question is None:
         raise HTTPException(status_code=422, detail={"code": "invalid_question_number"})
+    path = await request.app.state.state_store.get_path(user.uid)
+    if path and path.get("setId") == set_id and question_number > int(path.get("done", 0)) + 1:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "step_locked", "message": "지금 단계를 먼저 끝내야 다음 단계가 열려요."},
+        )
 
     plan = await _current_plan(request, user.uid)
     limits = plans.limits_for(plan)
@@ -2650,6 +2955,7 @@ async def evaluate_practice(
         raise HTTPException(status_code=409, detail={"code": "request_processing"}) from error
 
     if reservation.status == "cached" and reservation.result:
+        await _complete_path_step(request, user.uid, set_id, question_number)
         return PracticeEvaluation.model_validate(reservation.result)
 
     try:
@@ -2664,6 +2970,7 @@ async def evaluate_practice(
         await request.app.state.state_store.finalize_request(
             request_id, serialized_result, request.app.state.request_result_ttl_hours
         )
+        await _complete_path_step(request, user.uid, set_id, question_number)
         return result
     except AIServiceError as error:
         # 쓸 만한 결과를 못 준 실패다 → 예약한 토큰을 정확히 한 번 되돌린다.
@@ -2867,6 +3174,7 @@ async def evaluate_mock_session(
             result=serialized_result,
             ttl_hours=request.app.state.request_result_ttl_hours,
         )
+        await _record_activity_safely(request, user.uid, "mock")
         return result
     except RewardNotVerified as error:
         await request.app.state.state_store.fail_operation(

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import os
 import random
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 
 from app.models.api import DifficultyAdjustment, RewardPurpose
+from app.services import progress as progress_rules
 from app.services.difficulty import (
     adjusted_level,
     expected_target_level,
@@ -370,6 +372,51 @@ class StateStore(ABC):
         """오늘 이 종류 보상을 아직 한도만큼 받지 않았으면 보너스 토큰 1개를 준다.
         반환: {"granted": bool, "bonusRemaining": int}. 보너스는 광고 보너스와 같이 그날 자정에 사라진다."""
 
+    # --- 레벨 · XP · 스트릭 · 날짜별 활동(userProgress/{uid}, activityDays/{uid}_{date}) ------
+    @abstractmethod
+    async def get_progress(self, uid: str) -> dict[str, Any]:
+        """닉네임 · 누적 XP · 스트릭. 없으면 기본값."""
+
+    @abstractmethod
+    async def set_nickname(self, uid: str, nickname: str) -> dict[str, Any]: ...
+
+    @abstractmethod
+    async def record_activity(
+        self, uid: str, date_key: str, kind: str, *, xp: int, xp_cap: int, count: int = 1
+    ) -> dict[str, Any]:
+        """활동 1건 기록: 그날 횟수 +count, XP는 종류별 하루 상한까지만, 스트릭 갱신.
+        반환: {"gained": int, "progress": {...}, "day": {...}}."""
+
+    @abstractmethod
+    async def list_activity_days(self, uid: str, date_keys: list[str]) -> list[dict[str, Any]]:
+        """주어진 날짜들 중 활동이 있는 날의 기록."""
+
+    @abstractmethod
+    async def import_legacy_progress(
+        self, uid: str, *, xp: int, streak: int, best_streak: int, last_day: str | None
+    ) -> dict[str, Any]:
+        """브라우저에만 있던 XP · 스트릭을 한 번만 옮긴다(서버 값보다 클 때만)."""
+
+    @abstractmethod
+    async def use_daily_counter(self, uid: str, date_key: str, key: str, limit: int) -> dict[str, Any]:
+        """dailyUsage의 key 카운터를 한도 안에서 1 올린다(예: gamePlays_speed).
+        반환: {"allowed": bool, "used": int}."""
+
+    # --- 학습 경로(userProgress.path): 지금 묶음 · 끝낸 단계 수 · 연 상자 -----------------
+    @abstractmethod
+    async def get_path(self, uid: str) -> dict[str, Any] | None: ...
+
+    @abstractmethod
+    async def set_path(self, uid: str, path: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    async def advance_path_step(self, uid: str, set_id: str, number: int) -> bool:
+        """지금 묶음의 다음 단계(done+1)를 끝냈으면 한 칸 올리고 True."""
+
+    @abstractmethod
+    async def claim_path_chest(self, uid: str, set_id: str, slot: int) -> bool:
+        """그 상자 위치까지 단계를 끝냈고 아직 안 열었으면 열고 True."""
+
     # --- 웹 결제(토스 일반결제) -------------------------------------------------
     @abstractmethod
     async def get_wallet(self, uid: str) -> dict[str, Any]:
@@ -461,6 +508,66 @@ def _normalize_legacy_question_set(record: dict[str, Any]) -> dict[str, Any]:
 def _activity_count_key(kind: str) -> str:
     """dailyUsage 문서의 활동 보상 횟수 필드(예: activityReward_chest)."""
     return f"activityReward_{kind}"
+
+
+def _progress_defaults() -> dict[str, Any]:
+    return {"nickname": None, "xp": 0, "streak": 0, "bestStreak": 0, "lastActiveDay": None, "legacyImported": False}
+
+
+def _apply_activity(
+    progress: dict[str, Any], day: dict[str, Any], *, date_key: str, kind: str,
+    xp: int, xp_cap: int, count: int,
+) -> int:
+    """progress · day dict를 제자리에서 고치고 실제로 얻은 XP를 돌려준다(두 저장소 공용)."""
+    counts = dict(day.get("counts") or {})
+    xp_by_kind = dict(day.get("xpByKind") or {})
+    counts[kind] = int(counts.get(kind, 0)) + count
+    before = int(xp_by_kind.get(kind, 0))
+    gained = max(0, min(xp, xp_cap - before))
+    xp_by_kind[kind] = before + gained
+    day.update(
+        date=date_key, counts=counts, xpByKind=xp_by_kind,
+        # 목표 달성은 활동 수에 안 센다
+        total=int(day.get("total", 0)) + (0 if kind == "goal" else count),
+        xp=int(day.get("xp", 0)) + gained,
+    )
+    streak = progress_rules.next_streak(int(progress.get("streak") or 0), progress.get("lastActiveDay"), date_key)
+    progress.update(
+        xp=int(progress.get("xp") or 0) + gained,
+        streak=streak,
+        bestStreak=max(int(progress.get("bestStreak") or 0), streak),
+        lastActiveDay=date_key,
+    )
+    return gained
+
+
+def _apply_legacy(progress: dict[str, Any], *, xp: int, streak: int, best_streak: int, last_day: str | None) -> None:
+    if progress.get("legacyImported"):
+        return
+    progress["legacyImported"] = True
+    progress["xp"] = max(int(progress.get("xp") or 0), min(max(0, xp), progress_rules.LEGACY_XP_CAP))
+    best = min(max(0, best_streak, streak), progress_rules.LEGACY_STREAK_CAP)
+    progress["bestStreak"] = max(int(progress.get("bestStreak") or 0), best)
+    if last_day and re.fullmatch(r"\d{8}", last_day) and not progress.get("lastActiveDay"):
+        progress["streak"] = min(max(0, streak), progress_rules.LEGACY_STREAK_CAP)
+        progress["lastActiveDay"] = last_day
+
+
+def _advance_path(path: dict[str, Any] | None, set_id: str, number: int) -> bool:
+    if not path or path.get("setId") != set_id or int(path.get("done", 0)) != number - 1:
+        return False
+    path["done"] = number
+    return True
+
+
+def _claim_path_chest(path: dict[str, Any] | None, set_id: str, slot: int) -> bool:
+    if not path or path.get("setId") != set_id or int(path.get("done", 0)) < slot:
+        return False
+    chests = list(path.get("chests") or [])
+    if slot in chests:
+        return False
+    path["chests"] = [*chests, slot]
+    return True
 
 
 def _usage_defaults() -> dict[str, int]:
@@ -652,6 +759,8 @@ class InMemoryStateStore(StateStore):
         self._wallets: dict[str, dict[str, Any]] = {}
         self._game_pools: dict[str, list[dict[str, Any]]] = {}
         self._web_orders: dict[str, dict[str, Any]] = {}
+        self._progress: dict[str, dict[str, Any]] = {}
+        self._activity_days: dict[str, dict[str, Any]] = {}  # key: f"{uid}:{date}"
 
     async def get_entitlement(self, uid: str) -> dict[str, Any] | None:
         async with self._lock:
@@ -679,6 +788,63 @@ class InMemoryStateStore(StateStore):
                 usage[key] = int(usage.get(key, 0)) + 1
                 usage["bonusRemaining"] += 1
             return {"granted": granted, "bonusRemaining": usage["bonusRemaining"]}
+
+    async def get_progress(self, uid: str) -> dict[str, Any]:
+        async with self._lock:
+            return {**_progress_defaults(), **deepcopy(self._progress.get(uid) or {})}
+
+    async def set_nickname(self, uid: str, nickname: str) -> dict[str, Any]:
+        async with self._lock:
+            progress = self._progress.setdefault(uid, {**_progress_defaults(), "uid": uid})
+            progress["nickname"] = nickname
+            return deepcopy(progress)
+
+    async def record_activity(
+        self, uid: str, date_key: str, kind: str, *, xp: int, xp_cap: int, count: int = 1
+    ) -> dict[str, Any]:
+        async with self._lock:
+            progress = self._progress.setdefault(uid, {**_progress_defaults(), "uid": uid})
+            day = self._activity_days.setdefault(f"{uid}:{date_key}", {"uid": uid})
+            gained = _apply_activity(progress, day, date_key=date_key, kind=kind, xp=xp, xp_cap=xp_cap, count=count)
+            return {"gained": gained, "progress": deepcopy(progress), "day": deepcopy(day)}
+
+    async def list_activity_days(self, uid: str, date_keys: list[str]) -> list[dict[str, Any]]:
+        async with self._lock:
+            return [deepcopy(self._activity_days[f"{uid}:{key}"]) for key in date_keys if f"{uid}:{key}" in self._activity_days]
+
+    async def import_legacy_progress(
+        self, uid: str, *, xp: int, streak: int, best_streak: int, last_day: str | None
+    ) -> dict[str, Any]:
+        async with self._lock:
+            progress = self._progress.setdefault(uid, {**_progress_defaults(), "uid": uid})
+            _apply_legacy(progress, xp=xp, streak=streak, best_streak=best_streak, last_day=last_day)
+            return deepcopy(progress)
+
+    async def use_daily_counter(self, uid: str, date_key: str, key: str, limit: int) -> dict[str, Any]:
+        async with self._lock:
+            usage = self._usage.setdefault(self._usage_id(uid, date_key), _usage_defaults())
+            usage["date"] = date_key
+            used = int(usage.get(key, 0))
+            if used >= limit:
+                return {"allowed": False, "used": used}
+            usage[key] = used + 1
+            return {"allowed": True, "used": used + 1}
+
+    async def get_path(self, uid: str) -> dict[str, Any] | None:
+        async with self._lock:
+            return deepcopy((self._progress.get(uid) or {}).get("path"))
+
+    async def set_path(self, uid: str, path: dict[str, Any]) -> None:
+        async with self._lock:
+            self._progress.setdefault(uid, {**_progress_defaults(), "uid": uid})["path"] = deepcopy(path)
+
+    async def advance_path_step(self, uid: str, set_id: str, number: int) -> bool:
+        async with self._lock:
+            return _advance_path((self._progress.get(uid) or {}).get("path"), set_id, number)
+
+    async def claim_path_chest(self, uid: str, set_id: str, slot: int) -> bool:
+        async with self._lock:
+            return _claim_path_chest((self._progress.get(uid) or {}).get("path"), set_id, slot)
 
     async def get_wallet(self, uid: str) -> dict[str, Any]:
         async with self._lock:
@@ -1113,7 +1279,7 @@ class InMemoryStateStore(StateStore):
                 self._usage, self._requests, self._rewards, self._question_sets,
                 self._question_histories, self._profiles, self._operations,
                 self._mock_sessions, self._entitlements, self._study_plans,
-                self._wallets,
+                self._wallets, self._progress, self._activity_days,
             )
             for store in stores:
                 for key in list(store):
@@ -1905,6 +2071,111 @@ class FirestoreStateStore(StateStore):
 
         return await asyncio.to_thread(run)
 
+    def _progress_ref(self, uid: str):
+        return self._client.collection("userProgress").document(uid)
+
+    def _activity_day_ref(self, uid: str, date_key: str):
+        return self._client.collection("activityDays").document(f"{uid}_{date_key}")
+
+    async def get_progress(self, uid: str) -> dict[str, Any]:
+        def read() -> dict[str, Any]:
+            snapshot = self._progress_ref(uid).get()
+            return {**_progress_defaults(), **((snapshot.to_dict() if snapshot.exists else None) or {})}
+
+        return await asyncio.to_thread(read)
+
+    async def set_nickname(self, uid: str, nickname: str) -> dict[str, Any]:
+        await asyncio.to_thread(self._progress_ref(uid).set, {"uid": uid, "nickname": nickname}, merge=True)
+        return await self.get_progress(uid)
+
+    async def record_activity(
+        self, uid: str, date_key: str, kind: str, *, xp: int, xp_cap: int, count: int = 1
+    ) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            progress_ref = self._progress_ref(uid)
+            day_ref = self._activity_day_ref(uid, date_key)
+
+            @firestore.transactional
+            def apply(transaction: firestore.Transaction) -> dict[str, Any]:
+                progress = {**_progress_defaults(), **(progress_ref.get(transaction=transaction).to_dict() or {})}
+                day = day_ref.get(transaction=transaction).to_dict() or {}
+                gained = _apply_activity(progress, day, date_key=date_key, kind=kind, xp=xp, xp_cap=xp_cap, count=count)
+                transaction.set(progress_ref, {**progress, "uid": uid}, merge=True)
+                transaction.set(day_ref, {**day, "uid": uid})
+                return {"gained": gained, "progress": progress, "day": day}
+
+            return apply(self._client.transaction(max_attempts=20))
+
+        return await asyncio.to_thread(run)
+
+    async def list_activity_days(self, uid: str, date_keys: list[str]) -> list[dict[str, Any]]:
+        def read() -> list[dict[str, Any]]:
+            refs = [self._activity_day_ref(uid, key) for key in date_keys]
+            return [snapshot.to_dict() for snapshot in self._client.get_all(refs) if snapshot.exists]
+
+        return await asyncio.to_thread(read)
+
+    async def import_legacy_progress(
+        self, uid: str, *, xp: int, streak: int, best_streak: int, last_day: str | None
+    ) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            progress_ref = self._progress_ref(uid)
+
+            @firestore.transactional
+            def apply(transaction: firestore.Transaction) -> dict[str, Any]:
+                progress = {**_progress_defaults(), **(progress_ref.get(transaction=transaction).to_dict() or {})}
+                _apply_legacy(progress, xp=xp, streak=streak, best_streak=best_streak, last_day=last_day)
+                transaction.set(progress_ref, {**progress, "uid": uid}, merge=True)
+                return progress
+
+            return apply(self._client.transaction(max_attempts=10))
+
+        return await asyncio.to_thread(run)
+
+    async def use_daily_counter(self, uid: str, date_key: str, key: str, limit: int) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            usage_ref = self._client.collection("dailyUsage").document(self._usage_id(uid, date_key))
+
+            @firestore.transactional
+            def apply(transaction: firestore.Transaction) -> dict[str, Any]:
+                used = int((usage_ref.get(transaction=transaction).to_dict() or {}).get(key, 0))
+                if used >= limit:
+                    return {"allowed": False, "used": used}
+                transaction.set(usage_ref, {"uid": uid, "date": date_key, key: used + 1}, merge=True)
+                return {"allowed": True, "used": used + 1}
+
+            return apply(self._client.transaction(max_attempts=20))
+
+        return await asyncio.to_thread(run)
+
+    async def get_path(self, uid: str) -> dict[str, Any] | None:
+        return (await self.get_progress(uid)).get("path")
+
+    async def set_path(self, uid: str, path: dict[str, Any]) -> None:
+        await asyncio.to_thread(self._progress_ref(uid).set, {"uid": uid, "path": path}, merge=True)
+
+    async def _update_path(self, uid: str, change: Callable[[dict[str, Any] | None], bool]) -> bool:
+        def run() -> bool:
+            ref = self._progress_ref(uid)
+
+            @firestore.transactional
+            def apply(transaction: firestore.Transaction) -> bool:
+                path = (ref.get(transaction=transaction).to_dict() or {}).get("path")
+                changed = change(path)
+                if changed:
+                    transaction.set(ref, {"uid": uid, "path": path}, merge=True)
+                return changed
+
+            return apply(self._client.transaction(max_attempts=10))
+
+        return await asyncio.to_thread(run)
+
+    async def advance_path_step(self, uid: str, set_id: str, number: int) -> bool:
+        return await self._update_path(uid, lambda path: _advance_path(path, set_id, number))
+
+    async def claim_path_chest(self, uid: str, set_id: str, slot: int) -> bool:
+        return await self._update_path(uid, lambda path: _claim_path_chest(path, set_id, slot))
+
     async def get_wallet(self, uid: str) -> dict[str, Any]:
         def read() -> dict[str, Any]:
             snapshot = self._client.collection("userProfiles").document(uid).get()
@@ -2000,6 +2271,7 @@ class FirestoreStateStore(StateStore):
     _USER_OWNED_COLLECTIONS = (
         "dailyUsage", "aiRequests", "adRewardIntents", "questionSets",
         "questionHistories", "mockSessions", "operationRequests",
+        "userProgress", "activityDays",
     )
 
     async def delete_user_data(self, uid: str) -> int:

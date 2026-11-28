@@ -465,6 +465,36 @@ class UsageResponse(BaseModel):
     mock_remaining: int | None = Field(default=None, alias="mockRemaining", ge=0)
     mock_session_stage: str | None = Field(default=None, alias="mockSessionStage")
     purchased_tokens: int = Field(default=0, alias="purchasedTokens", ge=0)
+    # 광고 보고 토큰 받기(무료 앱): 오늘 본 횟수 / 하루 최대 — 화면에 "n/5"로 보인다.
+    ad_rewards_used: int = Field(default=0, alias="adRewardsUsed", ge=0)
+    ad_rewards_max: int = Field(default=0, alias="adRewardsMax", ge=0)
+    # 오픽게임 게임별 오늘 플레이 수와 하루 한도
+    game_plays: dict[str, int] = Field(default_factory=dict, alias="gamePlays")
+    game_plays_limit: int = Field(default=0, alias="gamePlaysLimit", ge=0)
+
+
+class GamePlayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    game: Literal["speed", "typing", "meaning", "build", "fill", "dictation", "rain"]
+
+
+class GamePlayResponse(BaseModel):
+    """게임 한 판 시작. setIndex는 오늘 만든 게임 세트 중 이번 판에 쓸 세트(판마다 다른 문제)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    game: str
+    used: int
+    limit: int
+    set_index: int = Field(alias="setIndex")
+
+
+class GameFinishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    game: Literal["speed", "typing", "meaning", "build", "fill", "dictation", "rain"]
+    correct: int = Field(ge=0, le=500)
 
 
 class RewardPurpose(StrEnum):
@@ -489,6 +519,93 @@ class ActivityRewardResponse(BaseModel):
 
     granted: bool
     bonus_remaining: int = Field(alias="bonusRemaining")
+
+
+class LevelProgress(BaseModel):
+    """누적 XP에서 계산한 레벨(상한 없음, 레벨이 오를수록 필요한 XP가 커진다)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    level: int
+    xp: int  # 누적 XP
+    level_xp: int = Field(alias="levelXp")  # 이번 레벨에서 쌓은 XP
+    level_need: int = Field(alias="levelNeed")  # 다음 레벨까지 필요한 XP(이번 레벨 통 크기)
+
+
+class ProfileResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    nickname: str | None = None
+    progress: LevelProgress
+    streak: int
+    best_streak: int = Field(alias="bestStreak")
+    today_count: int = Field(alias="todayCount")
+    today_xp: int = Field(alias="todayXp")
+    daily_goal: int = Field(alias="dailyGoal")
+
+
+class NicknameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nickname: str = Field(min_length=1, max_length=40)
+
+
+class ActivityDay(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    date: str  # YYYYMMDD(KST)
+    total: int
+    xp: int
+    counts: dict[str, int]
+
+
+class ActivityDaysResponse(BaseModel):
+    days: list[ActivityDay]
+
+
+class LegacyProgressRequest(BaseModel):
+    """브라우저에만 있던 XP · 스트릭(한 번만 반영)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    xp: int = Field(ge=0, le=1_000_000)
+    streak: int = Field(ge=0, le=10_000)
+    best_streak: int = Field(default=0, ge=0, le=10_000, alias="bestStreak")
+    last_day: str | None = Field(default=None, alias="lastDay", pattern=r"^\d{8}$")
+
+
+class XpGain(BaseModel):
+    """활동 하나로 얻은 XP와 그 뒤의 레벨(레벨업 연출용)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    gained: int
+    progress: LevelProgress
+    leveled_up: bool = Field(alias="leveledUp")
+    streak: int
+
+
+class PathResponse(BaseModel):
+    """학습 경로: 10단계 묶음 하나와 진행도. 지금 단계(done+1)를 AI 분석까지 끝내야 다음이 열린다."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    chapter: int
+    question_set: QuestionSetResponse = Field(alias="set")
+    done: int  # 이 묶음에서 끝낸 단계 수(0~10)
+    steps: int
+    chest_slots: list[int] = Field(alias="chestSlots")  # 이 단계를 끝내면 열리는 상자 위치
+    claimed_chests: list[int] = Field(alias="claimedChests")
+    next_locked: bool = Field(alias="nextLocked")  # 오늘 새 묶음 한도에 걸림(무료: 하루 1묶음)
+
+
+class PathChestResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    opened: bool
+    token_granted: bool = Field(alias="tokenGranted")  # 상자 토큰은 하루 3개까지, 그 뒤는 XP만
+    bonus_remaining: int = Field(alias="bonusRemaining")
+    xp: XpGain | None = None
 
 
 class RewardIntentRequest(BaseModel):
